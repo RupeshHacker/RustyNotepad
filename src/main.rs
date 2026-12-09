@@ -7,32 +7,38 @@ mod search;
 mod ui;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, FillRect, COLOR_WINDOW, HBRUSH, HDC,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
 use windows::Win32::UI::Controls::RichEdit::EN_SELCHANGE;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_BAR_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR,
-    TCN_SELCHANGE,
+    InitCommonControlsEx, DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
+    NMHDR, ODT_TAB, TCHITTESTINFO, TCM_GETITEMRECT, TCM_HITTEST, TCN_SELCHANGE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, IsDialogMessageW, LoadCursorW, PostQuitMessage, RegisterClassExW,
-    SetWindowLongPtrW, ShowWindow, TranslateAcceleratorW, TranslateMessage, CW_USEDEFAULT,
-    EN_CHANGE, GWLP_USERDATA, IDC_ARROW, MSG, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_NCDESTROY, WM_NOTIFY, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetMessageW, GetParent, GetWindowLongPtrW, IsDialogMessageW, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW, ShowWindow,
+    TranslateAcceleratorW, TranslateMessage, CW_USEDEFAULT, EN_CHANGE, EN_VSCROLL, GWLP_USERDATA,
+    GWLP_WNDPROC, IDC_ARROW, MSG, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MBUTTONUP, WM_NCDESTROY,
+    WM_NOTIFY, WM_PAINT, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_OVERLAPPEDWINDOW,
 };
 
-use app::AppState;
+use app::{AppState, TAB_CLOSE_MARGIN};
 use ui::{
-    create_accelerators, create_main_menu, to_wide, IDC_TAB, IDM_EDIT_COPY, IDM_EDIT_CUT,
+    create_accelerators, create_main_menu, rgb, to_wide, IDC_TAB, IDM_EDIT_COPY, IDM_EDIT_CUT,
     IDM_EDIT_PASTE, IDM_EDIT_SELECT_ALL, IDM_EDIT_UNDO, IDM_FILE_CLOSE, IDM_FILE_EXIT,
     IDM_FILE_NEW, IDM_FILE_OPEN, IDM_FILE_SAVE, IDM_FILE_SAVE_AS, IDM_HELP_ABOUT,
-    IDM_SEARCH_FIND, IDM_SEARCH_FIND_NEXT, IDM_SEARCH_REPLACE,
+    IDM_SEARCH_FIND, IDM_SEARCH_FIND_NEXT, IDM_SEARCH_REPLACE, WM_APP_CLOSE_TAB,
 };
+
+static ORIG_TAB_PROC: AtomicIsize = AtomicIsize::new(0);
 
 fn main() -> windows::core::Result<()> {
     unsafe {
@@ -48,6 +54,17 @@ fn main() -> windows::core::Result<()> {
         let _ = LoadLibraryW(PCWSTR(msftedit.as_ptr()));
 
         let hinstance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let gutter_class = to_wide("RustyNotepadGutter");
+        let gutter_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(gutter_wnd_proc),
+            hInstance: hinstance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: PCWSTR(gutter_class.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&gutter_wc);
+
         let class_name = to_wide("RustyNotepadMainWindow");
 
         let wc = WNDCLASSEXW {
@@ -80,8 +97,14 @@ fn main() -> windows::core::Result<()> {
             None,
         )?;
 
-        // Open any file paths passed on the command line.
+        // Open any file paths passed on the command line, and subclass the tab control.
         if let Some(app) = get_app_state(hwnd) {
+            let orig = SetWindowLongPtrW(
+                app.hwnd_tab,
+                GWLP_WNDPROC,
+                tab_wnd_proc as *const () as isize,
+            );
+            ORIG_TAB_PROC.store(orig, Ordering::Relaxed);
             for arg in std::env::args_os().skip(1) {
                 app.open_path(PathBuf::from(arg));
             }
@@ -160,6 +183,10 @@ unsafe extern "system" fn wnd_proc(
                     app.on_text_changed();
                     return LRESULT(0);
                 }
+                if code == EN_VSCROLL {
+                    app.invalidate_gutter();
+                    return LRESULT(0);
+                }
 
                 match id {
                     IDM_FILE_NEW => {
@@ -206,6 +233,22 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            if dis.CtlType == ODT_TAB && dis.CtlID == IDC_TAB as u32 {
+                if let Some(app) = get_app_state(hwnd) {
+                    app.draw_tab_item(dis);
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_APP_CLOSE_TAB => {
+            if let Some(app) = get_app_state(hwnd) {
+                app.close_tab(wparam.0);
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             if let Some(app) = get_app_state(hwnd) {
                 if !app.can_close_all() {
@@ -237,4 +280,96 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
     }
+}
+
+unsafe extern "system" fn gutter_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_PAINT {
+        if let Ok(parent) = GetParent(hwnd) {
+            if let Some(app) = get_app_state(parent) {
+                app.paint_gutter(hwnd);
+                return LRESULT(0);
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn tab_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => {
+            let hdc = HDC(wparam.0 as *mut _);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let brush = CreateSolidBrush(rgb(234, 234, 234));
+            FillRect(hdc, &rc, brush);
+            let _ = DeleteObject(brush);
+            return LRESULT(1);
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut hti = TCHITTESTINFO {
+                pt: POINT { x, y },
+                ..Default::default()
+            };
+            let idx = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                TCM_HITTEST,
+                WPARAM(0),
+                LPARAM(&mut hti as *mut _ as isize),
+            )
+            .0;
+            if idx >= 0 {
+                let mut item_rc = RECT::default();
+                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    hwnd,
+                    TCM_GETITEMRECT,
+                    WPARAM(idx as usize),
+                    LPARAM(&mut item_rc as *mut _ as isize),
+                );
+                if x >= item_rc.right - TAB_CLOSE_MARGIN && x <= item_rc.right {
+                    if let Ok(parent) = GetParent(hwnd) {
+                        let _ = PostMessageW(parent, WM_APP_CLOSE_TAB, WPARAM(idx as usize), LPARAM(0));
+                    }
+                    return LRESULT(0);
+                }
+            }
+        }
+        WM_MBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut hti = TCHITTESTINFO {
+                pt: POINT { x, y },
+                ..Default::default()
+            };
+            let idx = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                TCM_HITTEST,
+                WPARAM(0),
+                LPARAM(&mut hti as *mut _ as isize),
+            )
+            .0;
+            if idx >= 0 {
+                if let Ok(parent) = GetParent(hwnd) {
+                    let _ = PostMessageW(parent, WM_APP_CLOSE_TAB, WPARAM(idx as usize), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+
+    let orig = ORIG_TAB_PROC.load(Ordering::Relaxed);
+    let orig_proc: WNDPROC = std::mem::transmute(orig);
+    CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam)
 }

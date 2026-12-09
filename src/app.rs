@@ -2,15 +2,20 @@ use std::fs;
 use std::path::PathBuf;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetTextMetricsW,
+    InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HFONT, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
+};
 use windows::Win32::UI::Controls::Dialogs::{
     FindTextW, ReplaceTextW, FINDMSGSTRINGW, FINDREPLACEW, FINDREPLACE_FLAGS, FR_DIALOGTERM,
     FR_DOWN, FR_FINDNEXT, FR_MATCHCASE, FR_REPLACE, FR_REPLACEALL, FR_WHOLEWORD,
 };
 use windows::Win32::UI::Controls::{
-    EM_SETSEL, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW, TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT,
-    TCM_DELETEITEM, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETITEMW,
-    TCS_FOCUSNEVER, WC_TABCONTROLW,
+    DRAWITEMSTRUCT, EM_SETSEL, ODS_SELECTED, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW,
+    TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT, TCM_DELETEITEM, TCM_GETCURSEL, TCM_INSERTITEMW,
+    TCM_SETCURSEL, TCM_SETITEMSIZE, TCM_SETITEMW, TCS_FIXEDWIDTH, TCS_FOCUSNEVER,
+    TCS_OWNERDRAWFIXED, WC_TABCONTROLW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -25,19 +30,28 @@ use crate::brackets::{find_caret_bracket, scan_unmatched_brackets, to_richedit_u
 use crate::document::Document;
 use crate::search::{find_next_match, replace_all_text, selection_matches};
 use crate::ui::{
-    apply_bracket_highlights, create_editor_font, create_ui_font, from_wide, get_caret_pos,
-    get_cursor_line_col, get_edit_text, get_edit_wide, get_selection_range, replace_selection,
-    set_edit_text, set_selection_range, show_open_dialog, show_save_dialog, to_wide, IDC_STATUS,
-    IDC_TAB,
+    apply_bracket_highlights, create_editor_bold_font, create_editor_font, create_ui_bold_font,
+    create_ui_font, from_wide, get_caret_pos, get_cursor_line_col, get_edit_text, get_edit_wide,
+    get_first_visible_line, get_line_count, get_selection_range, replace_selection, rgb,
+    set_edit_text, set_selection_range, show_open_dialog, show_save_dialog, to_wide, IDC_GUTTER,
+    IDC_STATUS, IDC_TAB,
 };
+
+pub const GUTTER_WIDTH: i32 = 52;
+pub const TAB_WIDTH: isize = 175;
+pub const TAB_HEIGHT: isize = 32;
+pub const TAB_CLOSE_MARGIN: i32 = 24;
 
 pub struct AppState {
     pub hwnd_main: HWND,
     pub hinstance: HINSTANCE,
     pub hwnd_tab: HWND,
+    pub hwnd_gutter: HWND,
     pub hwnd_status: HWND,
     pub font_editor: HFONT,
+    pub font_editor_bold: HFONT,
     pub font_ui: HFONT,
+    pub font_ui_bold: HFONT,
     pub documents: Vec<Document>,
     pub active_index: usize,
     pub untitled_counter: usize,
@@ -54,18 +68,23 @@ pub struct AppState {
 impl AppState {
     pub unsafe fn new(hwnd_main: HWND, hinstance: HINSTANCE) -> windows::core::Result<Self> {
         let font_editor = create_editor_font();
+        let font_editor_bold = create_editor_bold_font();
         let font_ui = create_ui_font();
+        let font_ui_bold = create_ui_bold_font();
 
-        // Create Tab Control
+        // Create Owner-Drawn Flat Tab Control
         let hwnd_tab = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             WC_TABCONTROLW,
             PCWSTR::null(),
-            WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE | WINDOW_STYLE(TCS_FOCUSNEVER),
+            WS_CHILD
+                | WS_CLIPSIBLINGS
+                | WS_VISIBLE
+                | WINDOW_STYLE(TCS_FOCUSNEVER | TCS_OWNERDRAWFIXED | TCS_FIXEDWIDTH),
             0,
             0,
             100,
-            30,
+            34,
             hwnd_main,
             HMENU(IDC_TAB as *mut _),
             hinstance,
@@ -77,6 +96,29 @@ impl AppState {
             WPARAM(font_ui.0 as usize),
             LPARAM(1),
         );
+        SendMessageW(
+            hwnd_tab,
+            TCM_SETITEMSIZE,
+            WPARAM(0),
+            LPARAM((TAB_HEIGHT << 16) | TAB_WIDTH),
+        );
+
+        // Create Line-Number Gutter
+        let gutter_class = to_wide("RustyNotepadGutter");
+        let hwnd_gutter = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            PCWSTR(gutter_class.as_ptr()),
+            PCWSTR::null(),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            GUTTER_WIDTH,
+            100,
+            hwnd_main,
+            HMENU(IDC_GUTTER as *mut _),
+            hinstance,
+            None,
+        )?;
 
         // Create Status Bar
         let hwnd_status = CreateWindowExW(
@@ -98,9 +140,12 @@ impl AppState {
             hwnd_main,
             hinstance,
             hwnd_tab,
+            hwnd_gutter,
             hwnd_status,
             font_editor,
+            font_editor_bold,
             font_ui,
+            font_ui_bold,
             documents: Vec::new(),
             active_index: 0,
             untitled_counter: 0,
@@ -448,6 +493,192 @@ impl AppState {
             WPARAM(3),
             LPARAM(part3.as_ptr() as isize),
         );
+        self.invalidate_gutter();
+    }
+
+    pub unsafe fn invalidate_gutter(&self) {
+        let _ = InvalidateRect(self.hwnd_gutter, None, false);
+    }
+
+    pub unsafe fn draw_tab_item(&self, dis: &DRAWITEMSTRUCT) {
+        let index = dis.itemID as usize;
+        let Some(doc) = self.documents.get(index) else {
+            return;
+        };
+        let hdc = dis.hDC;
+        let rc = dis.rcItem;
+        let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+
+        let bg_color = if selected {
+            rgb(255, 255, 255)
+        } else {
+            rgb(242, 242, 242)
+        };
+        let bg_brush = CreateSolidBrush(bg_color);
+        FillRect(hdc, &rc, bg_brush);
+        let _ = DeleteObject(bg_brush);
+
+        if selected {
+            let accent_rc = RECT {
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                bottom: (rc.top + 3).min(rc.bottom),
+            };
+            let accent_brush = CreateSolidBrush(rgb(0, 120, 212));
+            FillRect(hdc, &accent_rc, accent_brush);
+            let _ = DeleteObject(accent_brush);
+        } else {
+            let border_brush = CreateSolidBrush(rgb(220, 220, 220));
+            let bottom_rc = RECT {
+                left: rc.left,
+                top: (rc.bottom - 1).max(rc.top),
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            FillRect(hdc, &bottom_rc, border_brush);
+            let _ = DeleteObject(border_brush);
+        }
+
+        // Subtle right divider between tabs
+        let div_brush = CreateSolidBrush(rgb(220, 220, 220));
+        let div_rc = RECT {
+            left: (rc.right - 1).max(rc.left),
+            top: rc.top + 4,
+            right: rc.right,
+            bottom: (rc.bottom - 4).max(rc.top + 4),
+        };
+        FillRect(hdc, &div_rc, div_brush);
+        let _ = DeleteObject(div_brush);
+
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let font = if selected { self.font_ui_bold } else { self.font_ui };
+        let old_font = SelectObject(hdc, font);
+
+        let _ = SetTextColor(
+            hdc,
+            if selected {
+                rgb(30, 30, 30)
+            } else {
+                rgb(90, 90, 90)
+            },
+        );
+
+        let mut text_rc = RECT {
+            left: rc.left + 12,
+            top: rc.top + 2,
+            right: (rc.right - TAB_CLOSE_MARGIN).max(rc.left + 12),
+            bottom: rc.bottom,
+        };
+        let mut label = to_wide(&doc.tab_label());
+        let len = label.len().saturating_sub(1);
+        DrawTextW(
+            hdc,
+            &mut label[..len],
+            &mut text_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        // Draw '×' close button on the right of the tab
+        let _ = SelectObject(hdc, self.font_ui);
+        let _ = SetTextColor(hdc, rgb(120, 120, 120));
+        let mut close_rc = RECT {
+            left: (rc.right - TAB_CLOSE_MARGIN).max(rc.left),
+            top: rc.top + 1,
+            right: rc.right - 4,
+            bottom: rc.bottom,
+        };
+        let mut close_txt = to_wide("×");
+        DrawTextW(
+            hdc,
+            &mut close_txt[..1],
+            &mut close_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let _ = SelectObject(hdc, old_font);
+    }
+
+    pub unsafe fn paint_gutter(&self, hwnd_gutter: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd_gutter, &mut ps);
+
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd_gutter, &mut rc);
+
+        let bg_brush = CreateSolidBrush(rgb(247, 247, 247));
+        FillRect(hdc, &rc, bg_brush);
+        let _ = DeleteObject(bg_brush);
+
+        let border_brush = CreateSolidBrush(rgb(226, 226, 226));
+        let border_rc = RECT {
+            left: (rc.right - 1).max(0),
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        };
+        FillRect(hdc, &border_rc, border_brush);
+        let _ = DeleteObject(border_brush);
+
+        if let Some(doc) = self.documents.get(self.active_index) {
+            let hwnd_edit = doc.hwnd_edit;
+            let first_line = get_first_visible_line(hwnd_edit);
+            let total_lines = get_line_count(hwnd_edit);
+            let (active_line, _) = get_cursor_line_col(hwnd_edit);
+
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let old_font = SelectObject(hdc, self.font_editor);
+
+            let mut tm = TEXTMETRICW::default();
+            let _ = GetTextMetricsW(hdc, &mut tm);
+            let line_h = tm.tmHeight.max(1);
+
+            let mut y = 2i32;
+            let mut line_idx = first_line;
+            while y < rc.bottom && line_idx < total_lines {
+                let line_num = line_idx + 1;
+                let is_active = line_num == active_line;
+
+                let _ = SelectObject(
+                    hdc,
+                    if is_active {
+                        self.font_editor_bold
+                    } else {
+                        self.font_editor
+                    },
+                );
+                let _ = SetTextColor(
+                    hdc,
+                    if is_active {
+                        rgb(0, 120, 212)
+                    } else {
+                        rgb(140, 140, 140)
+                    },
+                );
+
+                let mut num_rc = RECT {
+                    left: 4,
+                    top: y,
+                    right: (rc.right - 10).max(4),
+                    bottom: y + line_h,
+                };
+                let mut num_wide = to_wide(&line_num.to_string());
+                let len = num_wide.len().saturating_sub(1);
+                DrawTextW(
+                    hdc,
+                    &mut num_wide[..len],
+                    &mut num_rc,
+                    DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                y += line_h;
+                line_idx += 1;
+            }
+
+            let _ = SelectObject(hdc, old_font);
+        }
+
+        let _ = EndPaint(hwnd_gutter, &ps);
     }
 
     pub unsafe fn update_tab_title(&self, index: usize) {
@@ -524,8 +755,19 @@ impl AppState {
         let edit_w = (display_rc.right - edit_x).max(0);
         let edit_h = (display_rc.bottom - edit_y).max(0);
 
+        let gutter_w = GUTTER_WIDTH.min(edit_w);
+        let _ = MoveWindow(self.hwnd_gutter, edit_x, edit_y, gutter_w, edit_h, true);
+        let _ = InvalidateRect(self.hwnd_gutter, None, false);
+
         if let Some(doc) = self.documents.get(self.active_index) {
-            let _ = MoveWindow(doc.hwnd_edit, edit_x, edit_y, edit_w, edit_h, true);
+            let _ = MoveWindow(
+                doc.hwnd_edit,
+                edit_x + gutter_w,
+                edit_y,
+                (edit_w - gutter_w).max(0),
+                edit_h,
+                true,
+            );
         }
     }
 
@@ -740,7 +982,9 @@ impl Drop for AppState {
     fn drop(&mut self) {
         unsafe {
             let _ = DeleteObject(self.font_editor);
+            let _ = DeleteObject(self.font_editor_bold);
             let _ = DeleteObject(self.font_ui);
+            let _ = DeleteObject(self.font_ui_bold);
         }
     }
 }

@@ -3,12 +3,13 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::RichEdit::{
-    EM_EXLIMITTEXT, EM_SETEVENTMASK, ENM_CHANGE, ENM_SELCHANGE,
+    EM_EXLIMITTEXT, EM_SETEVENTMASK, ENM_CHANGE, ENM_SCROLL, ENM_SELCHANGE,
 };
+use windows::Win32::UI::Controls::EM_SETMARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, SendMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_NOHIDESEL, ES_WANTRETURN, HMENU, WINDOW_EX_STYLE, WM_SETFONT, WS_CHILD, WS_HSCROLL,
-    WS_VSCROLL,
+    CreateWindowExW, DestroyWindow, SendMessageW, EC_LEFTMARGIN, EC_RIGHTMARGIN, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN, HMENU, WINDOW_EX_STYLE, WM_SETFONT,
+    WS_CHILD, WS_HSCROLL, WS_VSCROLL,
 };
 
 use crate::ui::{to_wide, IDC_EDIT_BASE};
@@ -64,13 +65,20 @@ impl Document {
             LPARAM(1),
         );
 
-        // Allow large files (up to 64 MB) and enable EN_CHANGE + EN_SELCHANGE notifications.
+        // Allow large files (up to 64 MB), set comfortable horizontal margins,
+        // and enable EN_CHANGE, EN_SELCHANGE, and EN_VSCROLL notifications.
         SendMessageW(hwnd_edit, EM_EXLIMITTEXT, WPARAM(0), LPARAM(64 * 1024 * 1024));
+        SendMessageW(
+            hwnd_edit,
+            EM_SETMARGINS,
+            WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize),
+            LPARAM(((10isize) << 16) | 10),
+        );
         SendMessageW(
             hwnd_edit,
             EM_SETEVENTMASK,
             WPARAM(0),
-            LPARAM((ENM_CHANGE | ENM_SELCHANGE) as isize),
+            LPARAM((ENM_CHANGE | ENM_SELCHANGE | ENM_SCROLL) as isize),
         );
 
         Ok(Self {

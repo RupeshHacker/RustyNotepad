@@ -14,12 +14,15 @@ use windows::Win32::UI::Controls::RichEdit::{
     CHARFORMAT2W, CHARFORMATW, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_SETCHARFORMAT,
     SCF_SELECTION,
 };
-use windows::Win32::UI::Controls::{EM_LINEFROMCHAR, EM_LINEINDEX, EM_REPLACESEL, EM_SCROLLCARET};
+use windows::Win32::UI::Controls::{
+    EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_LINEFROMCHAR, EM_LINEINDEX, EM_REPLACESEL,
+    EM_SCROLLCARET,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_F3;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateAcceleratorTableW, CreateMenu, CreatePopupMenu, GetWindowTextLengthW,
     GetWindowTextW, SendMessageW, SetWindowTextW, ACCEL, FCONTROL, FSHIFT, FVIRTKEY, HACCEL,
-    HMENU, MF_POPUP, MF_SEPARATOR, MF_STRING, WM_SETREDRAW,
+    HMENU, MF_POPUP, MF_SEPARATOR, MF_STRING, WM_APP, WM_SETREDRAW,
 };
 
 use crate::brackets::CaretBracket;
@@ -45,7 +48,10 @@ pub const IDM_HELP_ABOUT: u16 = 301;
 
 pub const IDC_TAB: isize = 1001;
 pub const IDC_STATUS: isize = 1002;
+pub const IDC_GUTTER: isize = 1003;
 pub const IDC_EDIT_BASE: isize = 2000;
+
+pub const WM_APP_CLOSE_TAB: u32 = WM_APP + 1;
 
 /// Encodes a Rust `&str` as a null-terminated UTF-16 `Vec<u16>`.
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -147,7 +153,7 @@ pub unsafe fn create_accelerators() -> windows::core::Result<HACCEL> {
 pub unsafe fn create_editor_font() -> HFONT {
     let face = to_wide("Consolas");
     CreateFontW(
-        -15,
+        -16,
         0,
         0,
         0,
@@ -164,11 +170,32 @@ pub unsafe fn create_editor_font() -> HFONT {
     )
 }
 
+/// Creates the bold monospace font for active line numbers in the gutter.
+pub unsafe fn create_editor_bold_font() -> HFONT {
+    let face = to_wide("Consolas");
+    CreateFontW(
+        -16,
+        0,
+        0,
+        0,
+        700,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY.0 as u32,
+        (FIXED_PITCH.0 | FF_MODERN.0) as u32,
+        PCWSTR(face.as_ptr()),
+    )
+}
+
 /// Creates the UI font (Segoe UI 9pt) for tabs and status bar.
 pub unsafe fn create_ui_font() -> HFONT {
     let face = to_wide("Segoe UI");
     CreateFontW(
-        -12,
+        -13,
         0,
         0,
         0,
@@ -185,17 +212,58 @@ pub unsafe fn create_ui_font() -> HFONT {
     )
 }
 
+/// Creates the bold UI font (Segoe UI 9pt Bold) for active tabs.
+pub unsafe fn create_ui_bold_font() -> HFONT {
+    let face = to_wide("Segoe UI");
+    CreateFontW(
+        -13,
+        0,
+        0,
+        0,
+        600,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY.0 as u32,
+        (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+        PCWSTR(face.as_ptr()),
+    )
+}
+
+/// Shared Win32 Open/Save file-type filter list.
+fn file_dialog_filter() -> Vec<u16> {
+    concat!(
+        "All Files (*.*)\0*.*\0",
+        "Text Files (*.txt; *.log)\0*.txt;*.log\0",
+        "Markdown (*.md; *.markdown)\0*.md;*.markdown\0",
+        "Rust (*.rs; *.toml)\0*.rs;*.toml\0",
+        "C / C++ (*.c; *.cpp; *.cc; *.h; *.hpp)\0*.c;*.cpp;*.cc;*.h;*.hpp\0",
+        "C# / Java (*.cs; *.java)\0*.cs;*.java\0",
+        "Python (*.py; *.pyw)\0*.py;*.pyw\0",
+        "JavaScript / TypeScript (*.js; *.jsx; *.ts; *.tsx)\0*.js;*.jsx;*.ts;*.tsx\0",
+        "HTML / CSS (*.html; *.htm; *.css; *.scss; *.svg)\0*.html;*.htm;*.css;*.scss;*.svg\0",
+        "JSON / YAML / XML (*.json; *.yaml; *.yml; *.xml)\0*.json;*.yaml;*.yml;*.xml\0",
+        "Config / INI (*.ini; *.toml; *.conf; *.env)\0*.ini;*.toml;*.conf;*.env\0",
+        "SQL / Scripts (*.sql; *.ps1; *.bat; *.cmd; *.sh)\0*.sql;*.ps1;*.bat;*.cmd;*.sh\0",
+        "\0"
+    )
+    .encode_utf16()
+    .collect()
+}
+
 /// Opens the native Windows "Open File" dialog.
 pub unsafe fn show_open_dialog(owner: HWND) -> Option<PathBuf> {
     let mut file_buf = vec![0u16; 1024];
-    let filter: Vec<u16> = "All Files (*.*)\0*.*\0Text Files (*.txt)\0*.txt\0Rust Files (*.rs)\0*.rs\0\0"
-        .encode_utf16()
-        .collect();
+    let filter = file_dialog_filter();
 
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
         lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
         lpstrFile: PWSTR(file_buf.as_mut_ptr()),
         nMaxFile: file_buf.len() as u32,
         Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST,
@@ -216,16 +284,17 @@ pub unsafe fn show_save_dialog(owner: HWND, default_name: &str) -> Option<PathBu
     let copy_len = wide_default.len().min(file_buf.len() - 1);
     file_buf[..copy_len].copy_from_slice(&wide_default[..copy_len]);
 
-    let filter: Vec<u16> = "All Files (*.*)\0*.*\0Text Files (*.txt)\0*.txt\0Rust Files (*.rs)\0*.rs\0\0"
-        .encode_utf16()
-        .collect();
+    let filter = file_dialog_filter();
+    let def_ext = to_wide("txt");
 
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
         lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
         lpstrFile: PWSTR(file_buf.as_mut_ptr()),
         nMaxFile: file_buf.len() as u32,
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
         Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
         ..Default::default()
     };
@@ -299,8 +368,20 @@ pub unsafe fn replace_selection(hwnd_edit: HWND, replacement: &str) {
     );
 }
 
-const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(((b as u32) << 16) | ((g as u32) << 8) | (r as u32))
+}
+
+pub unsafe fn get_first_visible_line(hwnd_edit: HWND) -> usize {
+    SendMessageW(hwnd_edit, EM_GETFIRSTVISIBLELINE, WPARAM(0), LPARAM(0))
+        .0
+        .max(0) as usize
+}
+
+pub unsafe fn get_line_count(hwnd_edit: HWND) -> usize {
+    SendMessageW(hwnd_edit, EM_GETLINECOUNT, WPARAM(0), LPARAM(0))
+        .0
+        .max(1) as usize
 }
 
 unsafe fn set_range_format(
