@@ -1,0 +1,255 @@
+use std::path::PathBuf;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FF_MODERN,
+    FIXED_PITCH, HFONT,
+};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    FCONTROL, FSHIFT, FVIRTKEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateAcceleratorTableW, CreateMenu, CreatePopupMenu, GetWindowTextLengthW,
+    GetWindowTextW, SendMessageW, SetWindowTextW, ACCEL, HACCEL, HMENU, MF_POPUP, MF_SEPARATOR,
+    MF_STRING,
+};
+use windows::Win32::UI::Controls::{EM_EXGETSEL, EM_LINEFROMCHAR, EM_LINEINDEX, CHARRANGE};
+
+pub const IDM_FILE_NEW: u16 = 101;
+pub const IDM_FILE_OPEN: u16 = 102;
+pub const IDM_FILE_SAVE: u16 = 103;
+pub const IDM_FILE_SAVE_AS: u16 = 104;
+pub const IDM_FILE_CLOSE: u16 = 105;
+pub const IDM_FILE_EXIT: u16 = 106;
+
+pub const IDM_EDIT_UNDO: u16 = 201;
+pub const IDM_EDIT_CUT: u16 = 202;
+pub const IDM_EDIT_COPY: u16 = 203;
+pub const IDM_EDIT_PASTE: u16 = 204;
+pub const IDM_EDIT_SELECT_ALL: u16 = 205;
+
+pub const IDM_HELP_ABOUT: u16 = 301;
+
+pub const IDC_TAB: isize = 1001;
+pub const IDC_STATUS: isize = 1002;
+pub const IDC_EDIT_BASE: isize = 2000;
+
+/// Encodes a Rust `&str` as a null-terminated UTF-16 `Vec<u16>`.
+pub fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Decodes a null-terminated UTF-16 slice into a `String`.
+pub fn from_wide(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// Creates the main Win32 menu bar (File, Edit, Help).
+pub unsafe fn create_main_menu() -> windows::core::Result<HMENU> {
+    let menubar = CreateMenu()?;
+
+    let file_menu = CreatePopupMenu()?;
+    AppendMenuW(file_menu, MF_STRING, IDM_FILE_NEW as usize, PCWSTR(to_wide("&New\tCtrl+N").as_ptr()))?;
+    AppendMenuW(file_menu, MF_STRING, IDM_FILE_OPEN as usize, PCWSTR(to_wide("&Open...\tCtrl+O").as_ptr()))?;
+    AppendMenuW(file_menu, MF_STRING, IDM_FILE_SAVE as usize, PCWSTR(to_wide("&Save\tCtrl+S").as_ptr()))?;
+    AppendMenuW(file_menu, MF_STRING, IDM_FILE_SAVE_AS as usize, PCWSTR(to_wide("Save &As...\tCtrl+Shift+S").as_ptr()))?;
+    AppendMenuW(file_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+    AppendMenuW(file_menu, MF_STRING, IDM_FILE_CLOSE as usize, PCWSTR(to_wide("&Close Tab\tCtrl+W").as_ptr()))?;
+    AppendMenuW(file_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+    AppendMenuW(file_menu, MF_STRING, IDM_FILE_EXIT as usize, PCWSTR(to_wide("E&xit\tAlt+F4").as_ptr()))?;
+    AppendMenuW(menubar, MF_POPUP, file_menu.0 as usize, PCWSTR(to_wide("&File").as_ptr()))?;
+
+    let edit_menu = CreatePopupMenu()?;
+    AppendMenuW(edit_menu, MF_STRING, IDM_EDIT_UNDO as usize, PCWSTR(to_wide("&Undo\tCtrl+Z").as_ptr()))?;
+    AppendMenuW(edit_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+    AppendMenuW(edit_menu, MF_STRING, IDM_EDIT_CUT as usize, PCWSTR(to_wide("Cu&t\tCtrl+X").as_ptr()))?;
+    AppendMenuW(edit_menu, MF_STRING, IDM_EDIT_COPY as usize, PCWSTR(to_wide("&Copy\tCtrl+C").as_ptr()))?;
+    AppendMenuW(edit_menu, MF_STRING, IDM_EDIT_PASTE as usize, PCWSTR(to_wide("&Paste\tCtrl+V").as_ptr()))?;
+    AppendMenuW(edit_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+    AppendMenuW(edit_menu, MF_STRING, IDM_EDIT_SELECT_ALL as usize, PCWSTR(to_wide("Select &All\tCtrl+A").as_ptr()))?;
+    AppendMenuW(menubar, MF_POPUP, edit_menu.0 as usize, PCWSTR(to_wide("&Edit").as_ptr()))?;
+
+    let help_menu = CreatePopupMenu()?;
+    AppendMenuW(help_menu, MF_STRING, IDM_HELP_ABOUT as usize, PCWSTR(to_wide("&About RustyNotepad++").as_ptr()))?;
+    AppendMenuW(menubar, MF_POPUP, help_menu.0 as usize, PCWSTR(to_wide("&Help").as_ptr()))?;
+
+    Ok(menubar)
+}
+
+/// Creates keyboard accelerators for common file operations.
+pub unsafe fn create_accelerators() -> windows::core::Result<HACCEL> {
+    let accels = [
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: b'N' as u16,
+            cmd: IDM_FILE_NEW,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: b'O' as u16,
+            cmd: IDM_FILE_OPEN,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: b'S' as u16,
+            cmd: IDM_FILE_SAVE,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FSHIFT | FVIRTKEY,
+            key: b'S' as u16,
+            cmd: IDM_FILE_SAVE_AS,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: b'W' as u16,
+            cmd: IDM_FILE_CLOSE,
+        },
+    ];
+    CreateAcceleratorTableW(&accels)
+}
+
+/// Creates the monospace editor font (Consolas 11pt).
+pub unsafe fn create_editor_font() -> HFONT {
+    let face = to_wide("Consolas");
+    CreateFontW(
+        -15,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY.0 as u32,
+        (FIXED_PITCH.0 | FF_MODERN.0) as u32,
+        PCWSTR(face.as_ptr()),
+    )
+}
+
+/// Creates the UI font (Segoe UI 9pt) for tabs and status bar.
+pub unsafe fn create_ui_font() -> HFONT {
+    let face = to_wide("Segoe UI");
+    CreateFontW(
+        -12,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY.0 as u32,
+        (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+        PCWSTR(face.as_ptr()),
+    )
+}
+
+/// Opens the native Windows "Open File" dialog.
+pub unsafe fn show_open_dialog(owner: HWND) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 1024];
+    let filter: Vec<u16> = "All Files (*.*)\0*.*\0Text Files (*.txt)\0*.txt\0Rust Files (*.rs)\0*.rs\0\0"
+        .encode_utf16()
+        .collect();
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+
+    if GetOpenFileNameW(&mut ofn).as_bool() {
+        Some(PathBuf::from(from_wide(&file_buf)))
+    } else {
+        None
+    }
+}
+
+/// Opens the native Windows "Save As" dialog.
+pub unsafe fn show_save_dialog(owner: HWND, default_name: &str) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 1024];
+    let wide_default: Vec<u16> = default_name.encode_utf16().collect();
+    let copy_len = wide_default.len().min(file_buf.len() - 1);
+    file_buf[..copy_len].copy_from_slice(&wide_default[..copy_len]);
+
+    let filter: Vec<u16> = "All Files (*.*)\0*.*\0Text Files (*.txt)\0*.txt\0Rust Files (*.rs)\0*.rs\0\0"
+        .encode_utf16()
+        .collect();
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+
+    if GetSaveFileNameW(&mut ofn).as_bool() {
+        Some(PathBuf::from(from_wide(&file_buf)))
+    } else {
+        None
+    }
+}
+
+/// Reads the full text content from an editor HWND.
+pub unsafe fn get_edit_text(hwnd_edit: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd_edit);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let copied = GetWindowTextW(hwnd_edit, &mut buf);
+    from_wide(&buf[..copied as usize])
+}
+
+/// Replaces the full text content of an editor HWND.
+pub unsafe fn set_edit_text(hwnd_edit: HWND, text: &str) {
+    let wide = to_wide(text);
+    let _ = SetWindowTextW(hwnd_edit, PCWSTR(wide.as_ptr()));
+}
+
+/// Returns the 1-based (line, column) of the caret in a RichEdit control.
+pub unsafe fn get_cursor_line_col(hwnd_edit: HWND) -> (usize, usize) {
+    let mut range = CHARRANGE::default();
+    SendMessageW(
+        hwnd_edit,
+        EM_EXGETSEL,
+        None,
+        Some(windows::Win32::Foundation::LPARAM(&mut range as *mut _ as isize)),
+    );
+    let char_pos = range.cpMax.max(0) as usize;
+    let line = SendMessageW(
+        hwnd_edit,
+        EM_LINEFROMCHAR,
+        Some(windows::Win32::Foundation::WPARAM(char_pos)),
+        None,
+    )
+    .0 as isize;
+    let line_start = SendMessageW(
+        hwnd_edit,
+        EM_LINEINDEX,
+        Some(windows::Win32::Foundation::WPARAM(line as usize)),
+        None,
+    )
+    .0 as isize;
+
+    let line_num = (line.max(0) as usize) + 1;
+    let col_num = ((char_pos as isize - line_start).max(0) as usize) + 1;
+    (line_num, col_num)
+}
