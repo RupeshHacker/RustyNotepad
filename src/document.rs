@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::Controls::{EM_EXLIMITTEXT, EM_SETEVENTMASK, ENM_CHANGE, ENM_SELCHANGE};
+use windows::Win32::UI::Controls::RichEdit::{
+    EM_EXLIMITTEXT, EM_SETEVENTMASK, ENM_CHANGE, ENM_SELCHANGE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, SendMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
     ES_NOHIDESEL, ES_WANTRETURN, HMENU, WINDOW_EX_STYLE, WM_SETFONT, WS_CHILD, WS_HSCROLL,
@@ -48,9 +50,9 @@ impl Document {
             0,
             100,
             100,
-            Some(hwnd_parent),
-            Some(HMENU((IDC_EDIT_BASE + id_offset as isize) as *mut _)),
-            Some(hinstance),
+            hwnd_parent,
+            HMENU((IDC_EDIT_BASE + id_offset as isize) as *mut _),
+            hinstance,
             None,
         )?;
 
@@ -58,17 +60,17 @@ impl Document {
         SendMessageW(
             hwnd_edit,
             WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
+            WPARAM(font.0 as usize),
+            LPARAM(1),
         );
 
         // Allow large files (up to 64 MB) and enable EN_CHANGE + EN_SELCHANGE notifications.
-        SendMessageW(hwnd_edit, EM_EXLIMITTEXT, None, Some(LPARAM(64 * 1024 * 1024)));
+        SendMessageW(hwnd_edit, EM_EXLIMITTEXT, WPARAM(0), LPARAM(64 * 1024 * 1024));
         SendMessageW(
             hwnd_edit,
             EM_SETEVENTMASK,
-            None,
-            Some(LPARAM((ENM_CHANGE | ENM_SELCHANGE) as isize)),
+            WPARAM(0),
+            LPARAM((ENM_CHANGE | ENM_SELCHANGE) as isize),
         );
 
         Ok(Self {

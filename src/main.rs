@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod brackets;
 mod document;
+mod search;
 mod ui;
 
 use std::path::PathBuf;
@@ -9,17 +11,19 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+use windows::Win32::UI::Controls::RichEdit::EN_SELCHANGE;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, EN_SELCHANGE, ICC_BAR_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
-    NMHDR, TCN_SELCHANGE,
+    InitCommonControlsEx, ICC_BAR_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR,
+    TCN_SELCHANGE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
-    ShowWindow, TranslateAcceleratorW, TranslateMessage, CW_USEDEFAULT, EN_CHANGE, GWLP_USERDATA,
-    IDC_ARROW, MSG, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_NCDESTROY, WM_NOTIFY, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    GetWindowLongPtrW, IsDialogMessageW, LoadCursorW, PostQuitMessage, RegisterClassExW,
+    SetWindowLongPtrW, ShowWindow, TranslateAcceleratorW, TranslateMessage, CW_USEDEFAULT,
+    EN_CHANGE, GWLP_USERDATA, IDC_ARROW, MSG, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_DESTROY, WM_NCDESTROY, WM_NOTIFY, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use app::AppState;
@@ -27,6 +31,7 @@ use ui::{
     create_accelerators, create_main_menu, to_wide, IDC_TAB, IDM_EDIT_COPY, IDM_EDIT_CUT,
     IDM_EDIT_PASTE, IDM_EDIT_SELECT_ALL, IDM_EDIT_UNDO, IDM_FILE_CLOSE, IDM_FILE_EXIT,
     IDM_FILE_NEW, IDM_FILE_OPEN, IDM_FILE_SAVE, IDM_FILE_SAVE_AS, IDM_HELP_ABOUT,
+    IDM_SEARCH_FIND, IDM_SEARCH_FIND_NEXT, IDM_SEARCH_REPLACE,
 };
 
 fn main() -> windows::core::Result<()> {
@@ -70,8 +75,8 @@ fn main() -> windows::core::Result<()> {
             1100,
             720,
             None,
-            Some(menu),
-            Some(hinstance),
+            menu,
+            hinstance,
             None,
         )?;
 
@@ -86,6 +91,15 @@ fn main() -> windows::core::Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
+            let handled_by_dialog = get_app_state(hwnd)
+                .map(|app| {
+                    !app.hwnd_find_replace.0.is_null()
+                        && IsDialogMessageW(app.hwnd_find_replace, &msg).as_bool()
+                })
+                .unwrap_or(false);
+            if handled_by_dialog {
+                continue;
+            }
             if TranslateAcceleratorW(hwnd, accel, &msg) == 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -132,7 +146,7 @@ unsafe extern "system" fn wnd_proc(
         WM_SETFOCUS => {
             if let Some(app) = get_app_state(hwnd) {
                 if let Some(doc) = app.documents.get(app.active_index) {
-                    let _ = SetFocus(Some(doc.hwnd_edit));
+                    let _ = SetFocus(doc.hwnd_edit);
                 }
             }
             LRESULT(0)
@@ -163,8 +177,8 @@ unsafe extern "system" fn wnd_proc(
                         let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
                             hwnd,
                             WM_CLOSE,
-                            None,
-                            None,
+                            WPARAM(0),
+                            LPARAM(0),
                         );
                     }
                     IDM_EDIT_UNDO => app.undo(),
@@ -172,6 +186,9 @@ unsafe extern "system" fn wnd_proc(
                     IDM_EDIT_COPY => app.copy(),
                     IDM_EDIT_PASTE => app.paste(),
                     IDM_EDIT_SELECT_ALL => app.select_all(),
+                    IDM_SEARCH_FIND => app.open_find_dialog(),
+                    IDM_SEARCH_FIND_NEXT => app.find_next_shortcut(),
+                    IDM_SEARCH_REPLACE => app.open_replace_dialog(),
                     IDM_HELP_ABOUT => app.show_about(),
                     _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
@@ -184,7 +201,7 @@ unsafe extern "system" fn wnd_proc(
                 if nmhdr.idFrom == IDC_TAB as usize && nmhdr.code == TCN_SELCHANGE {
                     app.on_tab_sel_change();
                 } else if nmhdr.code == EN_SELCHANGE {
-                    app.update_status_bar();
+                    app.on_sel_changed();
                 }
             }
             LRESULT(0)
@@ -210,6 +227,14 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            if let Some(app) = get_app_state(hwnd) {
+                if msg == app.find_msg_id && msg != 0 {
+                    app.handle_find_replace_msg(lparam);
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }

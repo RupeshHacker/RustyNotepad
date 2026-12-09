@@ -1,23 +1,28 @@
 use std::path::PathBuf;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FF_MODERN,
-    FIXED_PITCH, HFONT,
+    CreateFontW, InvalidateRect, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
+    FF_MODERN, FIXED_PITCH, HFONT,
 };
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    FCONTROL, FSHIFT, FVIRTKEY,
+use windows::Win32::UI::Controls::RichEdit::{
+    CFE_AUTOBACKCOLOR, CFE_AUTOCOLOR, CFE_BOLD, CFM_BACKCOLOR, CFM_BOLD, CFM_COLOR,
+    CHARFORMAT2W, CHARFORMATW, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_SETCHARFORMAT,
+    SCF_SELECTION,
 };
+use windows::Win32::UI::Controls::{EM_LINEFROMCHAR, EM_LINEINDEX, EM_REPLACESEL, EM_SCROLLCARET};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_F3;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateAcceleratorTableW, CreateMenu, CreatePopupMenu, GetWindowTextLengthW,
-    GetWindowTextW, SendMessageW, SetWindowTextW, ACCEL, HACCEL, HMENU, MF_POPUP, MF_SEPARATOR,
-    MF_STRING,
+    GetWindowTextW, SendMessageW, SetWindowTextW, ACCEL, FCONTROL, FSHIFT, FVIRTKEY, HACCEL,
+    HMENU, MF_POPUP, MF_SEPARATOR, MF_STRING, WM_SETREDRAW,
 };
-use windows::Win32::UI::Controls::{EM_EXGETSEL, EM_LINEFROMCHAR, EM_LINEINDEX, CHARRANGE};
+
+use crate::brackets::CaretBracket;
 
 pub const IDM_FILE_NEW: u16 = 101;
 pub const IDM_FILE_OPEN: u16 = 102;
@@ -31,6 +36,10 @@ pub const IDM_EDIT_CUT: u16 = 202;
 pub const IDM_EDIT_COPY: u16 = 203;
 pub const IDM_EDIT_PASTE: u16 = 204;
 pub const IDM_EDIT_SELECT_ALL: u16 = 205;
+
+pub const IDM_SEARCH_FIND: u16 = 251;
+pub const IDM_SEARCH_FIND_NEXT: u16 = 252;
+pub const IDM_SEARCH_REPLACE: u16 = 253;
 
 pub const IDM_HELP_ABOUT: u16 = 301;
 
@@ -74,6 +83,12 @@ pub unsafe fn create_main_menu() -> windows::core::Result<HMENU> {
     AppendMenuW(edit_menu, MF_STRING, IDM_EDIT_SELECT_ALL as usize, PCWSTR(to_wide("Select &All\tCtrl+A").as_ptr()))?;
     AppendMenuW(menubar, MF_POPUP, edit_menu.0 as usize, PCWSTR(to_wide("&Edit").as_ptr()))?;
 
+    let search_menu = CreatePopupMenu()?;
+    AppendMenuW(search_menu, MF_STRING, IDM_SEARCH_FIND as usize, PCWSTR(to_wide("&Find...\tCtrl+F").as_ptr()))?;
+    AppendMenuW(search_menu, MF_STRING, IDM_SEARCH_FIND_NEXT as usize, PCWSTR(to_wide("Find &Next\tF3").as_ptr()))?;
+    AppendMenuW(search_menu, MF_STRING, IDM_SEARCH_REPLACE as usize, PCWSTR(to_wide("&Replace...\tCtrl+H").as_ptr()))?;
+    AppendMenuW(menubar, MF_POPUP, search_menu.0 as usize, PCWSTR(to_wide("&Search").as_ptr()))?;
+
     let help_menu = CreatePopupMenu()?;
     AppendMenuW(help_menu, MF_STRING, IDM_HELP_ABOUT as usize, PCWSTR(to_wide("&About RustyNotepad++").as_ptr()))?;
     AppendMenuW(menubar, MF_POPUP, help_menu.0 as usize, PCWSTR(to_wide("&Help").as_ptr()))?;
@@ -108,6 +123,21 @@ pub unsafe fn create_accelerators() -> windows::core::Result<HACCEL> {
             fVirt: FCONTROL | FVIRTKEY,
             key: b'W' as u16,
             cmd: IDM_FILE_CLOSE,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: b'F' as u16,
+            cmd: IDM_SEARCH_FIND,
+        },
+        ACCEL {
+            fVirt: FVIRTKEY,
+            key: VK_F3.0,
+            cmd: IDM_SEARCH_FIND_NEXT,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: b'H' as u16,
+            cmd: IDM_SEARCH_REPLACE,
         },
     ];
     CreateAcceleratorTableW(&accels)
@@ -207,15 +237,170 @@ pub unsafe fn show_save_dialog(owner: HWND, default_name: &str) -> Option<PathBu
     }
 }
 
-/// Reads the full text content from an editor HWND.
-pub unsafe fn get_edit_text(hwnd_edit: HWND) -> String {
+/// Reads the raw UTF-16 code units from an editor HWND (without trailing null).
+pub unsafe fn get_edit_wide(hwnd_edit: HWND) -> Vec<u16> {
     let len = GetWindowTextLengthW(hwnd_edit);
     if len <= 0 {
-        return String::new();
+        return Vec::new();
     }
     let mut buf = vec![0u16; (len as usize) + 1];
     let copied = GetWindowTextW(hwnd_edit, &mut buf);
-    from_wide(&buf[..copied as usize])
+    buf.truncate(copied as usize);
+    buf
+}
+
+/// Reads the full text content from an editor HWND.
+pub unsafe fn get_edit_text(hwnd_edit: HWND) -> String {
+    let wide = get_edit_wide(hwnd_edit);
+    String::from_utf16_lossy(&wide)
+}
+
+/// Returns the current caret offset (RichEdit UTF-16 code unit index).
+pub unsafe fn get_caret_pos(hwnd_edit: HWND) -> usize {
+    let (_, end) = get_selection_range(hwnd_edit);
+    end
+}
+
+/// Returns `(cpMin, cpMax)` as `(start, end)` in RichEdit UTF-16 code units.
+pub unsafe fn get_selection_range(hwnd_edit: HWND) -> (usize, usize) {
+    let mut range = CHARRANGE::default();
+    SendMessageW(
+        hwnd_edit,
+        EM_EXGETSEL,
+        WPARAM(0),
+        LPARAM(&mut range as *mut _ as isize),
+    );
+    (range.cpMin.max(0) as usize, range.cpMax.max(0) as usize)
+}
+
+/// Selects `[start, end)` in the RichEdit control and scrolls the caret into view.
+pub unsafe fn set_selection_range(hwnd_edit: HWND, start: usize, end: usize) {
+    let range = CHARRANGE {
+        cpMin: start as i32,
+        cpMax: end as i32,
+    };
+    SendMessageW(
+        hwnd_edit,
+        EM_EXSETSEL,
+        WPARAM(0),
+        LPARAM(&range as *const _ as isize),
+    );
+    SendMessageW(hwnd_edit, EM_SCROLLCARET, WPARAM(0), LPARAM(0));
+}
+
+/// Replaces the current selection in the RichEdit control (undoable).
+pub unsafe fn replace_selection(hwnd_edit: HWND, replacement: &str) {
+    let wide = to_wide(replacement);
+    SendMessageW(
+        hwnd_edit,
+        EM_REPLACESEL,
+        WPARAM(1),
+        LPARAM(wide.as_ptr() as isize),
+    );
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(((b as u32) << 16) | ((g as u32) << 8) | (r as u32))
+}
+
+unsafe fn set_range_format(
+    hwnd_edit: HWND,
+    start: i32,
+    end: i32,
+    cf: &CHARFORMAT2W,
+) {
+    let range = CHARRANGE {
+        cpMin: start,
+        cpMax: end,
+    };
+    SendMessageW(
+        hwnd_edit,
+        EM_EXSETSEL,
+        WPARAM(0),
+        LPARAM(&range as *const _ as isize),
+    );
+    SendMessageW(
+        hwnd_edit,
+        EM_SETCHARFORMAT,
+        WPARAM(SCF_SELECTION as usize),
+        LPARAM(cf as *const _ as isize),
+    );
+}
+
+/// Highlights matched brackets around the caret in blue and any unclosed/unmatched
+/// brackets across the document in red.
+pub unsafe fn apply_bracket_highlights(
+    hwnd_edit: HWND,
+    caret_bracket: &CaretBracket,
+    unmatched: &[usize],
+) {
+    let mut saved_sel = CHARRANGE::default();
+    SendMessageW(
+        hwnd_edit,
+        EM_EXGETSEL,
+        WPARAM(0),
+        LPARAM(&mut saved_sel as *mut _ as isize),
+    );
+
+    SendMessageW(hwnd_edit, WM_SETREDRAW, WPARAM(0), LPARAM(0));
+
+    // Reset all character formatting to default colors / non-bold.
+    let reset_cf = CHARFORMAT2W {
+        Base: CHARFORMATW {
+            cbSize: std::mem::size_of::<CHARFORMAT2W>() as u32,
+            dwMask: CFM_BACKCOLOR | CFM_COLOR | CFM_BOLD,
+            dwEffects: CFE_AUTOBACKCOLOR | CFE_AUTOCOLOR,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    set_range_format(hwnd_edit, 0, -1, &reset_cf);
+
+    // Highlight all unclosed/unmatched brackets in red.
+    if !unmatched.is_empty() {
+        let err_cf = CHARFORMAT2W {
+            Base: CHARFORMATW {
+                cbSize: std::mem::size_of::<CHARFORMAT2W>() as u32,
+                dwMask: CFM_BACKCOLOR | CFM_COLOR | CFM_BOLD,
+                dwEffects: CFE_BOLD,
+                crTextColor: rgb(180, 0, 0),
+                ..Default::default()
+            },
+            crBackColor: rgb(255, 200, 200),
+            ..Default::default()
+        };
+        for &pos in unmatched {
+            let p = pos as i32;
+            set_range_format(hwnd_edit, p, p + 1, &err_cf);
+        }
+    }
+
+    // Highlight the matched pair around the caret in blue/cyan.
+    if let CaretBracket::Matched { open, close } = *caret_bracket {
+        let match_cf = CHARFORMAT2W {
+            Base: CHARFORMATW {
+                cbSize: std::mem::size_of::<CHARFORMAT2W>() as u32,
+                dwMask: CFM_BACKCOLOR | CFM_COLOR | CFM_BOLD,
+                dwEffects: CFE_BOLD,
+                crTextColor: rgb(0, 60, 160),
+                ..Default::default()
+            },
+            crBackColor: rgb(185, 225, 255),
+            ..Default::default()
+        };
+        set_range_format(hwnd_edit, open as i32, open as i32 + 1, &match_cf);
+        set_range_format(hwnd_edit, close as i32, close as i32 + 1, &match_cf);
+    }
+
+    // Restore user selection and re-enable redraw.
+    SendMessageW(
+        hwnd_edit,
+        EM_EXSETSEL,
+        WPARAM(0),
+        LPARAM(&saved_sel as *const _ as isize),
+    );
+    SendMessageW(hwnd_edit, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+    let _ = InvalidateRect(hwnd_edit, None, false);
 }
 
 /// Replaces the full text content of an editor HWND.
@@ -230,22 +415,22 @@ pub unsafe fn get_cursor_line_col(hwnd_edit: HWND) -> (usize, usize) {
     SendMessageW(
         hwnd_edit,
         EM_EXGETSEL,
-        None,
-        Some(windows::Win32::Foundation::LPARAM(&mut range as *mut _ as isize)),
+        windows::Win32::Foundation::WPARAM(0),
+        windows::Win32::Foundation::LPARAM(&mut range as *mut _ as isize),
     );
     let char_pos = range.cpMax.max(0) as usize;
     let line = SendMessageW(
         hwnd_edit,
         EM_LINEFROMCHAR,
-        Some(windows::Win32::Foundation::WPARAM(char_pos)),
-        None,
+        windows::Win32::Foundation::WPARAM(char_pos),
+        windows::Win32::Foundation::LPARAM(0),
     )
     .0 as isize;
     let line_start = SendMessageW(
         hwnd_edit,
         EM_LINEINDEX,
-        Some(windows::Win32::Foundation::WPARAM(line as usize)),
-        None,
+        windows::Win32::Foundation::WPARAM(line as usize),
+        windows::Win32::Foundation::LPARAM(0),
     )
     .0 as isize;
 
