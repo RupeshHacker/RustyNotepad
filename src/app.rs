@@ -383,6 +383,12 @@ impl AppState {
         if index >= self.documents.len() {
             return;
         }
+        if self.documents.len() == 1 {
+            let doc = &self.documents[0];
+            if doc.path.is_none() && !doc.dirty && get_edit_text(doc.hwnd_edit).is_empty() {
+                return;
+            }
+        }
         if !self.prompt_save_if_dirty(index) {
             return;
         }
@@ -392,6 +398,7 @@ impl AppState {
         SendMessageW(self.hwnd_tab, TCM_DELETEITEM, WPARAM(index), LPARAM(0));
 
         if self.documents.is_empty() {
+            self.untitled_counter = 0;
             let _ = self.new_document();
         } else {
             let next = index.min(self.documents.len() - 1);
