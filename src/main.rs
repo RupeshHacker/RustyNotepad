@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use app::{AppState, TAB_CLOSE_MARGIN};
 use ui::{
     create_accelerators, create_main_menu, rgb, to_wide, IDC_TAB, IDM_EDIT_COPY, IDM_EDIT_CUT,
-    IDM_EDIT_PASTE, IDM_EDIT_SELECT_ALL, IDM_EDIT_UNDO, IDM_FILE_CLOSE, IDM_FILE_EXIT,
+    IDM_EDIT_PASTE, IDM_EDIT_REDO, IDM_EDIT_SELECT_ALL, IDM_EDIT_UNDO, IDM_FILE_CLOSE, IDM_FILE_EXIT,
     IDM_FILE_NEW, IDM_FILE_OPEN, IDM_FILE_SAVE, IDM_FILE_SAVE_AS, IDM_HELP_ABOUT,
     IDM_SEARCH_FIND, IDM_SEARCH_FIND_NEXT, IDM_SEARCH_REPLACE, WM_APP_CLOSE_TAB,
 };
@@ -209,6 +209,7 @@ unsafe extern "system" fn wnd_proc(
                         );
                     }
                     IDM_EDIT_UNDO => app.undo(),
+                    IDM_EDIT_REDO => app.redo(),
                     IDM_EDIT_CUT => app.cut(),
                     IDM_EDIT_COPY => app.copy(),
                     IDM_EDIT_PASTE => app.paste(),

@@ -11,8 +11,9 @@ use windows::Win32::UI::Controls::Dialogs::{
     FindTextW, ReplaceTextW, FINDMSGSTRINGW, FINDREPLACEW, FINDREPLACE_FLAGS, FR_DIALOGTERM,
     FR_DOWN, FR_FINDNEXT, FR_MATCHCASE, FR_REPLACE, FR_REPLACEALL, FR_WHOLEWORD,
 };
+use windows::Win32::UI::Controls::RichEdit::EM_REDO;
 use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, EM_SETSEL, ODS_SELECTED, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW,
+    DRAWITEMSTRUCT, EM_SETSEL, EM_UNDO, ODS_SELECTED, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW,
     TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT, TCM_DELETEITEM, TCM_GETCURSEL, TCM_INSERTITEMW,
     TCM_SETCURSEL, TCM_SETITEMSIZE, TCM_SETITEMW, TCS_FIXEDWIDTH, TCS_FOCUSNEVER,
     TCS_OWNERDRAWFIXED, WC_TABCONTROLW,
@@ -23,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetWindowTextW,
     ShowWindow, HMENU, IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
     MB_YESNOCANCEL, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPY, WM_CUT, WM_PASTE,
-    WM_SETFONT, WM_SIZE, WM_UNDO, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    WM_SETFONT, WM_SIZE, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 
 use crate::brackets::{find_caret_bracket, scan_unmatched_brackets, to_richedit_units};
@@ -785,7 +786,11 @@ impl AppState {
     }
 
     pub unsafe fn undo(&self) {
-        self.send_edit_command(WM_UNDO, WPARAM(0), LPARAM(0));
+        self.send_edit_command(EM_UNDO, WPARAM(0), LPARAM(0));
+    }
+
+    pub unsafe fn redo(&self) {
+        self.send_edit_command(EM_REDO, WPARAM(0), LPARAM(0));
     }
 
     pub unsafe fn cut(&self) {

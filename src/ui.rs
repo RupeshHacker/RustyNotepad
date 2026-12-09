@@ -39,6 +39,7 @@ pub const IDM_EDIT_CUT: u16 = 202;
 pub const IDM_EDIT_COPY: u16 = 203;
 pub const IDM_EDIT_PASTE: u16 = 204;
 pub const IDM_EDIT_SELECT_ALL: u16 = 205;
+pub const IDM_EDIT_REDO: u16 = 206;
 
 pub const IDM_SEARCH_FIND: u16 = 251;
 pub const IDM_SEARCH_FIND_NEXT: u16 = 252;
@@ -81,6 +82,7 @@ pub unsafe fn create_main_menu() -> windows::core::Result<HMENU> {
 
     let edit_menu = CreatePopupMenu()?;
     AppendMenuW(edit_menu, MF_STRING, IDM_EDIT_UNDO as usize, PCWSTR(to_wide("&Undo\tCtrl+Z").as_ptr()))?;
+    AppendMenuW(edit_menu, MF_STRING, IDM_EDIT_REDO as usize, PCWSTR(to_wide("&Redo\tCtrl+Y").as_ptr()))?;
     AppendMenuW(edit_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
     AppendMenuW(edit_menu, MF_STRING, IDM_EDIT_CUT as usize, PCWSTR(to_wide("Cu&t\tCtrl+X").as_ptr()))?;
     AppendMenuW(edit_menu, MF_STRING, IDM_EDIT_COPY as usize, PCWSTR(to_wide("&Copy\tCtrl+C").as_ptr()))?;
@@ -144,6 +146,16 @@ pub unsafe fn create_accelerators() -> windows::core::Result<HACCEL> {
             fVirt: FCONTROL | FVIRTKEY,
             key: b'H' as u16,
             cmd: IDM_SEARCH_REPLACE,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: b'Z' as u16,
+            cmd: IDM_EDIT_UNDO,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: b'Y' as u16,
+            cmd: IDM_EDIT_REDO,
         },
     ];
     CreateAcceleratorTableW(&accels)
@@ -382,6 +394,48 @@ pub unsafe fn get_line_count(hwnd_edit: HWND) -> usize {
     SendMessageW(hwnd_edit, EM_GETLINECOUNT, WPARAM(0), LPARAM(0))
         .0
         .max(1) as usize
+}
+
+/// Returns the leading spaces/tabs on the line containing `caret` (up to `caret`).
+pub fn leading_whitespace_at_line(units: &[u16], caret: usize) -> String {
+    let pos = caret.min(units.len());
+    let mut line_start = pos;
+    while line_start > 0 {
+        let ch = units[line_start - 1];
+        if ch == b'\r' as u16 || ch == b'\n' as u16 {
+            break;
+        }
+        line_start -= 1;
+    }
+
+    let mut indent_end = line_start;
+    while indent_end < pos {
+        let ch = units[indent_end];
+        if ch == b' ' as u16 || ch == b'\t' as u16 {
+            indent_end += 1;
+        } else {
+            break;
+        }
+    }
+
+    String::from_utf16_lossy(&units[line_start..indent_end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_spaces_and_tabs_on_current_line() {
+        let units: Vec<u16> = "fn main() {\r    \tlet x = 1;".encode_utf16().collect();
+        assert_eq!(leading_whitespace_at_line(&units, units.len()), "    \t");
+    }
+
+    #[test]
+    fn empty_indent_when_line_starts_at_col_1() {
+        let units: Vec<u16> = "    first\rsecond".encode_utf16().collect();
+        assert_eq!(leading_whitespace_at_line(&units, units.len()), "");
+    }
 }
 
 unsafe fn set_range_format(
